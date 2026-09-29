@@ -33,10 +33,10 @@ class KVCache:
         Writes one token's key and value vectors into the cache
         at the given layer, block, and slot.
         """
-        if slot_in_block >= config.num_tokens_per_block or slot_in_block < 0:
+        if slot_in_block >= self.block_size or slot_in_block < 0:
             raise ValueError(
                 f"slot_in_block {slot_in_block} out of range "
-                f"(0 to {config.num_tokens_per_block - 1})"
+                f"(0 to {self.block_size - 1})"
             )
         self.key_cache[layer, block_index, :, slot_in_block, :] = key_vector
         self.value_cache[layer, block_index, :, slot_in_block, :] = value_vector

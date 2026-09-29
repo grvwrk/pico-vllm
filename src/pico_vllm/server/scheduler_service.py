@@ -71,14 +71,18 @@ class SchedulerService:
                 pending.completion.cancel()
         self._pending.clear()
 
-    async def submit(self, prompt: str, max_new_tokens: int) -> ManagedSequence:
+    async def submit(self, prompt: str, max_new_tokens: int, **sampling) -> ManagedSequence:
         """Queue a request and wait for its own completed sequence."""
-        pending = self._enqueue(prompt, max_new_tokens)
-        return await asyncio.shield(pending.completion)
+        pending = self._enqueue(prompt, max_new_tokens, **sampling)
+        try:
+            return await asyncio.shield(pending.completion)
+        except asyncio.CancelledError:
+            self.cancel(pending.request_id)
+            raise
 
-    async def submit_stream(self, prompt: str, max_new_tokens: int) -> GenerationStream:
+    async def submit_stream(self, prompt: str, max_new_tokens: int, **sampling) -> GenerationStream:
         """Queue a request and return an iterator of its generated token IDs."""
-        pending = self._enqueue(prompt, max_new_tokens, stream_tokens=True)
+        pending = self._enqueue(prompt, max_new_tokens, stream_tokens=True, **sampling)
         assert pending.tokens is not None
         return GenerationStream(
             request_id=pending.request_id,
@@ -87,7 +91,7 @@ class SchedulerService:
         )
 
     def _enqueue(
-        self, prompt: str, max_new_tokens: int, *, stream_tokens: bool = False
+        self, prompt: str, max_new_tokens: int, *, stream_tokens: bool = False, **sampling
     ) -> _PendingGeneration:
         if self._task is None:
             raise RuntimeError("SchedulerService has not been started.")
@@ -100,8 +104,25 @@ class SchedulerService:
             tokens=asyncio.Queue() if stream_tokens else None,
         )
         self._pending[seq_id] = pending
-        self.scheduler.add_request(seq_id, prompt, max_new_tokens)
+        try:
+            options = {key: value for key, value in sampling.items() if value not in (None, [], 0, 1.0)}
+            if options:
+                self.scheduler.add_request(seq_id, prompt, max_new_tokens, **sampling)
+            else:
+                self.scheduler.add_request(seq_id, prompt, max_new_tokens)
+        except Exception:
+            self._pending.pop(seq_id, None)
+            raise
         return pending
+
+    def cancel(self, request_id: str) -> None:
+        self.scheduler.cancel_request(request_id)
+        pending = self._pending.pop(request_id, None)
+        if pending is not None:
+            if pending.tokens is not None:
+                pending.tokens.put_nowait(None)
+            if not pending.completion.done():
+                pending.completion.cancel()
 
     def _publish_generated_tokens(self) -> None:
         active = list(self.scheduler.running.values()) + list(self.scheduler.finished.values())
@@ -120,7 +141,10 @@ class SchedulerService:
                 if pending.tokens is not None:
                     pending.tokens.put_nowait(None)
                 if not pending.completion.done():
-                    pending.completion.set_result(managed)
+                    if managed.error:
+                        pending.completion.set_exception(RuntimeError(managed.error))
+                    else:
+                        pending.completion.set_result(managed)
             # The result is handed to its waiting future; retaining it in the
             # scheduler would grow memory for a long-running server.
             del self.scheduler.finished[seq_id]

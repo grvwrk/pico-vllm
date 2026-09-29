@@ -33,14 +33,17 @@ class ManagedSequence:
     Wraps a Sequence with the extra bookkeeping the scheduler needs on top
     of what Sequence itself tracks (which is only cache/block state).
     """
-    def __init__(self, seq_id, prompt_ids, max_new_tokens):
+    def __init__(self, seq_id, prompt_ids, max_new_tokens, *, temperature=0.0, top_p=1.0, top_k=0, stop_sequences=None):
         self.seq_id = seq_id
         self.prompt_ids = prompt_ids          # tokenized prompt, not yet prefilled
         self.max_new_tokens = max_new_tokens
+        self.temperature, self.top_p, self.top_k = temperature, top_p, top_k
+        self.stop_sequences = stop_sequences or []
         self.generated_ids = []
         self.state = WAITING
         self.seq = None                       # real Sequence object, created at admission time
         self.has_been_prefilled = False        # tracks whether prefill has run yet
+        self.error = None
 
 
 class Scheduler:
@@ -70,12 +73,16 @@ class Scheduler:
         self.running = {}         # seq_id -> ManagedSequence, currently active
         self.finished = {}        # seq_id -> ManagedSequence, done
 
-    def add_request(self, seq_id, prompt, max_new_tokens):
+    def add_request(self, seq_id, prompt, max_new_tokens, *, temperature=0.0, top_p=1.0, top_k=0, stop_sequences=None):
         """Add a new request to the waiting queue. Doesn't allocate anything yet —
         admission (and block allocation) only happens once there's room."""
         inputs = self.tokenizer(prompt, return_tensors="pt")
         prompt_ids = inputs["input_ids"][0].to(self.device)
-        managed = ManagedSequence(seq_id, prompt_ids, max_new_tokens)
+        if len(prompt_ids) == 0:
+            raise ValueError("Prompt must contain at least one token.")
+        if len(prompt_ids) > self.bm.num_blocks * self.kv_cache.block_size:
+            raise ValueError(f"Prompt is too long for the KV cache ({len(prompt_ids)} tokens; capacity is {self.bm.num_blocks * self.kv_cache.block_size}).")
+        managed = ManagedSequence(seq_id, prompt_ids, max_new_tokens, temperature=temperature, top_p=top_p, top_k=top_k, stop_sequences=stop_sequences)
         self.waiting_queue.append(managed)
 
     def _evict(self, managed: ManagedSequence):
@@ -107,6 +114,14 @@ class Scheduler:
     def _step_sequence(self, managed: ManagedSequence):
         """Run exactly one forward pass for one sequence — either its prefill
         (first call) or a single decode step (every call after)."""
+        step_tokens = len(managed.prompt_ids) if not managed.has_been_prefilled else 1
+        required_blocks = (managed.seq.seq_len + step_tokens + self.kv_cache.block_size - 1) // self.kv_cache.block_size
+        missing_blocks = required_blocks - len(managed.seq.block_indices)
+        if missing_blocks > len(self.bm.free_block_pool):
+            managed.error = "KV cache is exhausted before this request can grow."
+            self._evict(managed)
+            return
+
         with torch.no_grad():
             if not managed.has_been_prefilled:
                 # First time this sequence runs: process the whole prompt at once
@@ -125,7 +140,20 @@ class Scheduler:
                     input_ids=next_input, is_prefill=False,
                 )
 
-        next_token = torch.argmax(logits).item()
+        logits = logits.float()
+        if managed.temperature <= 0:
+            next_token = torch.argmax(logits).item()
+        else:
+            logits = logits / managed.temperature
+            if managed.top_k:
+                threshold = torch.topk(logits, min(managed.top_k, logits.numel())).values[-1]
+                logits[logits < threshold] = -torch.inf
+            if managed.top_p < 1:
+                sorted_logits, indices = torch.sort(logits, descending=True)
+                cumulative = torch.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
+                sorted_logits[cumulative - torch.softmax(sorted_logits, dim=-1) >= managed.top_p] = -torch.inf
+                logits = torch.full_like(logits, -torch.inf).scatter(0, indices, sorted_logits)
+            next_token = torch.multinomial(torch.softmax(logits, dim=-1), 1).item()
         managed.generated_ids.append(next_token)
 
         # Check finishing conditions: EOS token, or hit this sequence's own
@@ -134,8 +162,17 @@ class Scheduler:
         # the whole batch)
         hit_eos = next_token == self.tokenizer.eos_token_id
         hit_max_len = len(managed.generated_ids) >= managed.max_new_tokens
-        if hit_eos or hit_max_len:
+        text = self.tokenizer.decode(managed.generated_ids, skip_special_tokens=True)
+        hit_stop = any(stop and stop in text for stop in managed.stop_sequences)
+        if hit_eos or hit_max_len or hit_stop:
             self._evict(managed)
+
+    def cancel_request(self, seq_id):
+        self.waiting_queue = [m for m in self.waiting_queue if m.seq_id != seq_id]
+        managed = self.running.get(seq_id)
+        if managed is not None:
+            self.bm.free_blocks(seq_id)
+            del self.running[seq_id]
 
     def step(self) -> bool:
         """Advance the scheduler by one iteration.

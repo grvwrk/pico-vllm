@@ -1,5 +1,6 @@
 class BlockManager:
     def __init__(self, num_block):
+        self.num_blocks = num_block
         self.free_block_pool = set(range(num_block))
         self.allocated_blocks = {} # seq_id -> list of block indices
 

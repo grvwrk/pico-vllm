@@ -43,9 +43,19 @@ uv run python scripts/run_naive_vs_continuous.py
 
 # Admission behavior while the KV-block pool is constrained
 uv run python scripts/run_admission_under_pressure.py
+
+# Repeated block-size, scheduler-budget, and concurrency sweeps (writes CSVs)
+uv run python scripts/run_ablations.py --runs 3 --output results/ablations.csv
+
+# Per-layer, per-decode-step logit error and SVG plot
+uv run python scripts/measure_logit_drift.py --output results/logit_drift.csv
 ```
 
 The first benchmark prints elapsed time, real generated-token count, wasted forward-pass steps, and throughput. The second prints the request-admission timeline. Results vary with CPU/GPU, PyTorch version, model-download state, and dtype; reproduce the *comparison* rather than expecting the exact wall-clock numbers in this README.
+
+For a matched server comparison, start pico-vLLM and official vLLM with the
+same model, GPU, dtype, cache block size, and token budget, then run
+`uv run python scripts/compare_openai_servers.py --pico-url http://127.0.0.1:8000 --vllm-url http://127.0.0.1:8001`.
 
 ## Run the API server
 
@@ -96,12 +106,12 @@ The API has two routes:
 | Route | Purpose |
 | --- | --- |
 | `GET /health` | Returns `{"status": "ok"}` when the server is running. |
-| `POST /generate` | Accepts `prompt` and optional `max_new_tokens` (default: 50); returns an ID, generated text, and token count. |
-| `POST /generate/stream` | Accepts the same body and emits SSE `token` events followed by a `done` event. |
+| `POST /generate` | Accepts `prompt`, `max_new_tokens`, `temperature`, `top_p`, `top_k`, and optional stop strings; returns generated text and token count. |
+| `POST /generate/stream` | Accepts the same body and emits SSE `token` events followed by a `done` event. Disconnecting cancels the queued/running request. |
 | `GET /v1/models` | Lists the one loaded model in OpenAI-compatible format. |
-| `POST /v1/chat/completions` | Minimal OpenAI-compatible chat endpoint supporting `messages`, `max_tokens`, and `stream`. |
+| `POST /v1/chat/completions` | Minimal OpenAI-compatible chat endpoint supporting `messages`, sampling options, stop strings, `max_tokens`, and `stream`. |
 
-The server owns one scheduler, model, block manager, and KV cache for its lifespan. Each request joins the shared waiting queue, and the background loop admits and steps active requests continuously. Use `/generate` for a completed response or `/generate/stream` to receive tokens as they are generated.
+The server owns one scheduler, model, block manager, and KV cache for its lifespan. Each request joins the shared waiting queue, and the background loop admits and steps active requests continuously. `/health` reports waiting queue depth and active request count. Invalid or empty prompts and prompts too large for the whole cache return HTTP 422; a request that later runs out of blocks returns HTTP 503.
 
 ### OpenAI-compatible chat
 
@@ -187,8 +197,13 @@ flowchart TB
         A[Prompt request]
     end
 
-    subgraph Scheduler["scheduler.py"]
-        E[admit / evict / step loop]
+    subgraph Server["server/api.py + scheduler_service.py"]
+        A2[HTTP validation and response streaming]
+        E[shared background service loop]
+    end
+
+    subgraph Scheduler["engine/scheduler.py"]
+        F[admit / reject / step loop]
     end
 
     subgraph Core["block_manager.py + kv_cache.py + sequence.py"]
@@ -201,19 +216,20 @@ flowchart TB
         I[gather_kv + GQA expand + SDPA]
     end
 
-    subgraph Model["model_wrapper.py"]
+    subgraph Model["models/qwen2.py"]
         J[24-layer forward pass, real pretrained weights]
     end
 
-    A --> E
-    E -->|allocate/free blocks| G
+    A --> A2 --> E --> F
+    F -->|allocate/free blocks| G
     G --> H
-    E --> S
+    F --> S
     S --> J
     J -->|Q/K/V per layer| I
     I -->|reads via block table| H
-    J -->|logits| E
-    E -->|generated tokens| A
+    J -->|logits| F
+    F -->|generated tokens| E
+    E --> A2 --> A
 
     style Core fill:#f1efe8,stroke:#444441
     style Scheduler fill:#f1efe8,stroke:#5f5e5a
@@ -221,17 +237,19 @@ flowchart TB
     style Model fill:#f1efe8,stroke:#888780
 ```
 
-A request enters the scheduler, which allocates an initial block via
+A request enters `src/pico_vllm/server/api.py`. `SchedulerService` queues
+requests and advances one shared `Scheduler` in the background, so concurrent
+HTTP requests can share continuous batching. The scheduler allocates an initial block via
 `BlockManager` and creates a `Sequence` to track its state. Each
 generation step runs the full 24-layer forward pass through
-`model_wrapper.py`, which calls `paged_attention.py` per layer —
+`src/pico_vllm/models/qwen2.py`, which calls `paged_attention.py` per layer —
 gathering that sequence's real (non-padded) key/value data from
 `KVCache` across its allocated blocks, expanding for GQA, and running
 attention. The scheduler re-evaluates admission and eviction before
 every single step, not just once per batch — this is what continuous
 batching actually means.
 
-A minimal FastAPI layer (`api.py`) wraps this for HTTP access.
+The API layer validates request parameters and exposes JSON and SSE routes.
 
 ---
 
@@ -252,7 +270,7 @@ output, not just assumed correct from the math:
   the process: the captured query was pre-RoPE while HF's cached keys
   are post-RoPE, causing a small but real mismatch — fixed by applying
   the same rotary embedding to the query before comparison.
-- **Full multi-layer generation (`model_wrapper.py`)** — compared
+- **Full multi-layer generation (`models/qwen2.py`)** — compared
   per-step logits against HF's own forward pass at identical input
   prefixes. In bfloat16, logits showed small, consistent numerical
   drift (~0.17-0.2 max abs diff) rather than growing/compounding error —
@@ -267,16 +285,12 @@ output, not just assumed correct from the math:
 
 ## Known limitations
 
-- **No preemption.** If a *running* sequence needs a new block and the
-  pool is fully exhausted (not just "this sequence needs one," but none
-  exist anywhere), the current scheduler raises rather than evicting
-  another running sequence or waiting gracefully. A real system would
-  need a preemption policy here.
-- **The server isn't truly concurrent yet.** `api.py` spins up a fresh
-  `Scheduler` per HTTP request rather than running one shared scheduler
-  loop that batches concurrent HTTP requests together. True concurrent
-  continuous batching would need a background loop stepping one shared
-  scheduler, with request handlers awaiting their own completion.
+- **No preemption.** If a running sequence needs more blocks and none are
+  free, that request is rejected with HTTP 503 and its blocks are released.
+  The scheduler does not suspend and resume sequences.
+- **Disconnect cancellation is cooperative.** A disconnected stream is
+  evicted after the current synchronous model step returns; an in-progress
+  forward pass cannot be interrupted.
 - **Attention uses gather + `scaled_dot_product_attention`, not a fused
   kernel.** Blocks are gathered into a contiguous tensor before
   attention rather than reading directly from scattered blocks inside a

@@ -46,7 +46,7 @@ class Qwen2Runner(ModelRunner):
         sin = sin.squeeze(0).unsqueeze(0)
         return (x * cos) + (rotate_half(x) * sin)
 
-    def forward_one_sequence(self, kv_cache, block_manager, sequence, input_ids, *, is_prefill: bool):
+    def forward_one_sequence(self, kv_cache, block_manager, sequence, input_ids, *, is_prefill: bool, intermediates=None):
         """Run the Qwen2 layers using pico-vLLM's paged KV-cache attention."""
         seq_len = input_ids.shape[0]
         position_offset = sequence.seq_len
@@ -94,6 +94,8 @@ class Qwen2Runner(ModelRunner):
             hidden_states = residual + layer.self_attn.o_proj(attention)
             residual = hidden_states
             hidden_states = residual + layer.mlp(layer.post_attention_layernorm(hidden_states))
+            if intermediates is not None:
+                intermediates.append(hidden_states.detach())
 
         hidden_states = self.model.model.norm(hidden_states)
         return self.model.lm_head(hidden_states)[0, -1, :]
