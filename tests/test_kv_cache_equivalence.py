@@ -25,7 +25,7 @@ def test_kv_cache_matches_hf():
     bm = BlockManager(num_block=8)  # small pool, only need 1 block for this test
     block_index = bm.allocate_block("test_seq")
 
-    cache = KVCache()
+    cache = KVCache(dtype=first_layer_key.dtype, device=first_layer_key.device)
 
     for t in range(seq_len):
         token_key = first_layer_key[0, :, t, :]

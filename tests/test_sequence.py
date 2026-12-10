@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from pico_vllm.core.block_manager import BlockManager
@@ -6,9 +7,19 @@ from pico_vllm.core.sequence import Sequence
 
 
 def make_fake_kv(kv_cache):
-    """Helper: build a random key/value vector matching kv_cache's shape."""
-    key = torch.randn(kv_cache.key_cache.shape[2], kv_cache.key_cache.shape[4], dtype=torch.bfloat16)
-    value = torch.randn(kv_cache.value_cache.shape[2], kv_cache.value_cache.shape[4], dtype=torch.bfloat16)
+    """Helper: build a random key/value vector matching kv_cache's shape and dtype."""
+    key = torch.randn(
+        kv_cache.key_cache.shape[2],
+        kv_cache.key_cache.shape[4],
+        dtype=kv_cache.key_cache.dtype,
+        device=kv_cache.key_cache.device,
+    )
+    value = torch.randn(
+        kv_cache.value_cache.shape[2],
+        kv_cache.value_cache.shape[4],
+        dtype=kv_cache.value_cache.dtype,
+        device=kv_cache.value_cache.device,
+    )
     return key, value
 
 
@@ -46,11 +57,8 @@ def test_append_token_crosses_block_boundary():
 
     # The next token should require a new block
     key, value = make_fake_kv(kv_cache)
-    try:
+    with pytest.raises(ValueError):
         seq.append_token(key, value, kv_cache, layer=0)
-        assert False, "Expected ValueError when block is full and no new_block_index given"
-    except ValueError:
-        pass
 
     # Now retry, correctly providing a new block
     second_block = bm.allocate_block("seq_B")
@@ -62,7 +70,7 @@ def test_append_token_crosses_block_boundary():
 
 def test_written_data_is_retrievable():
     bm = BlockManager(num_block=8)
-    kv_cache = KVCache()
+    kv_cache = KVCache(dtype=torch.bfloat16)
 
     first_block = bm.allocate_block("seq_C")
     seq = Sequence(seq_id="seq_C", initial_block_index=first_block)
@@ -74,10 +82,3 @@ def test_written_data_is_retrievable():
 
     assert torch.allclose(read_key[:, 0, :], key)
     assert torch.allclose(read_value[:, 0, :], value)
-
-
-if __name__ == "__main__":
-    test_append_token_within_first_block()
-    test_append_token_crosses_block_boundary()
-    test_written_data_is_retrievable()
-    print("All Sequence tests passed.")
