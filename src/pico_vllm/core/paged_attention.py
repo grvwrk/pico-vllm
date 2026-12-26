@@ -2,6 +2,7 @@ import torch
 from pico_vllm.core.kv_cache import KVCache
 from pico_vllm.core.sequence import Sequence
 
+
 def gather_kv(kv_cache: KVCache, layer, seq: Sequence):
     """
     Gathers the key and value vectors for a given sequence across all its allocated blocks.
@@ -30,10 +31,11 @@ def paged_attention(query, kv_cache: KVCache, layer, seq: Sequence, is_prefill: 
     Runs scaled dot-product attention for a sequence using its paged KV-cache.
 
     Gathers the sequence's real (non-padded) key/value data from its allocated
-    blocks, expands the KV heads to match the number of query heads (GQA),
-    and computes attention. Uses a causal mask during prefill (query attends
-    over the full prompt) and no mask during decode (a single new token's
-    query attending over an already-causal cache has nothing future to hide).
+    blocks and computes GQA attention directly via ``enable_gqa`` so we avoid
+    materializing expanded KV heads and match HuggingFace's SDPA kernel path.
+    Uses a causal mask during prefill (query attends over the full prompt) and
+    no mask during decode (a single new token's query attending over an
+    already-causal cache has nothing future to hide).
 
     Args:
         query: (num_query_heads, q_len, head_dim)
@@ -47,19 +49,15 @@ def paged_attention(query, kv_cache: KVCache, layer, seq: Sequence, is_prefill: 
     """
     gathered_keys, gathered_values = gather_kv(kv_cache, layer, seq)
 
-    group_size = kv_cache.architecture.num_heads // kv_cache.architecture.num_kv_heads
-    keys_expanded = gathered_keys.repeat_interleave(group_size, dim=0)
-    values_expanded = gathered_values.repeat_interleave(group_size, dim=0)
-
     query = query.unsqueeze(0)
-    keys_expanded = keys_expanded.unsqueeze(0)
-    values_expanded = values_expanded.unsqueeze(0)
+    keys = gathered_keys.unsqueeze(0)
+    values = gathered_values.unsqueeze(0)
 
     output = torch.nn.functional.scaled_dot_product_attention(
         query,
-        keys_expanded,
-        values_expanded,
+        keys,
+        values,
         is_causal=is_prefill,
+        enable_gqa=kv_cache.architecture.num_heads != kv_cache.architecture.num_kv_heads,
     )
-    output = output.squeeze(0)
-    return output
+    return output.squeeze(0)
