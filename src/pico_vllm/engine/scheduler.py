@@ -13,6 +13,7 @@ import torch
 from pico_vllm.core.block_manager import BlockManager, hash_block
 from pico_vllm.core.kv_cache import KVCache
 from pico_vllm.core.sequence import Sequence
+from pico_vllm.engine.sampling import sample_token
 from pico_vllm.models.base import ModelRunner
 from pico_vllm.models.qwen2 import Qwen2Runner
 
@@ -45,12 +46,17 @@ class ManagedSequence:
         self.top_k = top_k
         self.stop_sequences = stop_sequences or []
         self.seed = seed
+        self.generator: torch.Generator | None = None
+        if seed is not None:
+            self.generator = torch.Generator(device=prompt_ids.device)
+            self.generator.manual_seed(seed)
         self.generated_ids: list[int] = []
         self.state = WAITING
         self.seq: Sequence | None = None
         self.has_been_prefilled = False
         self.error: str | None = None
         self.finish_reason: str | None = None
+        self.matched_stop: str | None = None
         self.prefix_hit_tokens = 0
         self.preemptions = 0
 
@@ -308,21 +314,13 @@ class Scheduler:
                     is_prefill=False,
                 )
 
-        logits = logits.float()
-        if managed.temperature <= 0:
-            next_token = torch.argmax(logits).item()
-        else:
-            logits = logits / managed.temperature
-            if managed.top_k:
-                threshold = torch.topk(logits, min(managed.top_k, logits.numel())).values[-1]
-                logits[logits < threshold] = -torch.inf
-            if managed.top_p < 1:
-                sorted_logits, indices = torch.sort(logits, descending=True)
-                sorted_probs = torch.softmax(sorted_logits, dim=-1)
-                cumulative = sorted_probs.cumsum(dim=-1)
-                sorted_logits[cumulative - sorted_probs >= managed.top_p] = -torch.inf
-                logits = torch.full_like(logits, -torch.inf).scatter(0, indices, sorted_logits)
-            next_token = torch.multinomial(torch.softmax(logits, dim=-1), 1).item()
+        next_token = sample_token(
+            logits,
+            temperature=managed.temperature,
+            top_k=managed.top_k,
+            top_p=managed.top_p,
+            generator=managed.generator,
+        )
         managed.generated_ids.append(next_token)
 
         hit_eos = next_token == self.tokenizer.eos_token_id
@@ -330,7 +328,11 @@ class Scheduler:
         hit_stop = False
         if managed.stop_sequences:
             text = self.tokenizer.decode(managed.generated_ids, skip_special_tokens=True)
-            hit_stop = any(stop and stop in text for stop in managed.stop_sequences)
+            for stop in managed.stop_sequences:
+                if stop and stop in text:
+                    hit_stop = True
+                    managed.matched_stop = stop
+                    break
         if hit_eos or hit_stop:
             self._evict(managed, finish_reason="stop")
         elif hit_max_len:
