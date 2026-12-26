@@ -1,0 +1,26 @@
+{
+  "tag": "phase6_chunked_prefill",
+  "timestamp_utc": "2026-12-26T17:06:29.327103+00:00",
+  "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 4050 Laptop GPU",
+  "dtype": "torch.bfloat16",
+  "results": [
+    {
+      "chunk_size": "none",
+      "long_prompt_tokens": 1366,
+      "decode_itls_measured": 29,
+      "decode_itl_p50_ms": 68.512,
+      "decode_itl_p95_ms": 160.079,
+      "decode_itl_max_ms": 2153.4
+    },
+    {
+      "chunk_size": 64,
+      "long_prompt_tokens": 1366,
+      "decode_itls_measured": 29,
+      "decode_itl_p50_ms": 237.059,
+      "decode_itl_p95_ms": 251.916,
+      "decode_itl_max_ms": 255.473
+    }
+  ]
+}

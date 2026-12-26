@@ -1,8 +1,9 @@
 """
 scheduler.py
 
-Implements iteration-level continuous batching, optional prefix caching,
-per-sequence sampling, and stop conditions.
+Implements iteration-level continuous batching with optional prefix caching,
+recompute-on-resume preemption, chunked prefill, per-sequence sampling, and
+stop conditions.
 """
 
 from __future__ import annotations
@@ -34,18 +35,24 @@ class ManagedSequence:
         top_p=1.0,
         top_k=0,
         stop_sequences=None,
+        seed: int | None = None,
     ):
         self.seq_id = seq_id
         self.prompt_ids = prompt_ids
         self.max_new_tokens = max_new_tokens
-        self.temperature, self.top_p, self.top_k = temperature, top_p, top_k
+        self.temperature = temperature
+        self.top_p = top_p
+        self.top_k = top_k
         self.stop_sequences = stop_sequences or []
-        self.generated_ids = []
+        self.seed = seed
+        self.generated_ids: list[int] = []
         self.state = WAITING
-        self.seq = None
+        self.seq: Sequence | None = None
         self.has_been_prefilled = False
-        self.error = None
+        self.error: str | None = None
+        self.finish_reason: str | None = None
         self.prefix_hit_tokens = 0
+        self.preemptions = 0
 
 
 class Scheduler:
@@ -58,6 +65,7 @@ class Scheduler:
         *,
         max_batched_tokens: int | None = None,
         enable_prefix_caching: bool = False,
+        chunk_size: int | None = None,
     ):
         if isinstance(model_or_runner, ModelRunner):
             self.runner = model_or_runner
@@ -69,10 +77,13 @@ class Scheduler:
             self.tokenizer = tokenizer
         if block_manager is None or kv_cache is None:
             raise ValueError("Scheduler requires a block manager and KV cache.")
+        if chunk_size is not None and chunk_size < 1:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
         self.bm = block_manager
         self.kv_cache = kv_cache
         self.max_batched_tokens = max_batched_tokens
         self.enable_prefix_caching = enable_prefix_caching
+        self.chunk_size = chunk_size
         if enable_prefix_caching:
             self.bm.enable_prefix_caching = True
         self.device = self.runner.device
@@ -80,6 +91,8 @@ class Scheduler:
         self.waiting_queue: list[ManagedSequence] = []
         self.running: dict[object, ManagedSequence] = {}
         self.finished: dict[object, ManagedSequence] = {}
+        self.preemptions: int = 0
+        self._block_wait_guard = False
 
     def add_request(
         self,
@@ -91,6 +104,7 @@ class Scheduler:
         top_p=1.0,
         top_k=0,
         stop_sequences=None,
+        seed: int | None = None,
     ):
         inputs = self.tokenizer(prompt, return_tensors="pt")
         prompt_ids = inputs["input_ids"][0].to(self.device)
@@ -109,23 +123,62 @@ class Scheduler:
             top_p=top_p,
             top_k=top_k,
             stop_sequences=stop_sequences,
+            seed=seed,
         )
         self.waiting_queue.append(managed)
 
-    def _evict(self, managed: ManagedSequence):
-        self.bm.free_blocks(managed.seq_id)
-        managed.state = FINISHED
-        self.finished[managed.seq_id] = managed
-        del self.running[managed.seq_id]
+    def _context_ids(self, managed: ManagedSequence) -> torch.Tensor:
+        """Full token ids to prefill/recompute (prompt + any previously generated tokens)."""
+        if not managed.generated_ids:
+            return managed.prompt_ids
+        gen = torch.tensor(managed.generated_ids, dtype=managed.prompt_ids.dtype, device=self.device)
+        return torch.cat([managed.prompt_ids, gen], dim=0)
 
-    def _lookup_prefix_hits(self, prompt_ids: torch.Tensor) -> tuple[list[int], list[str]]:
-        """Walk full prompt blocks via chained hash and return (hit_blocks, all_full_hashes)."""
+    def _evict(self, managed: ManagedSequence, finish_reason: str | None = None):
+        if managed.seq_id in self.bm.allocated_blocks:
+            self.bm.free_blocks(managed.seq_id)
+        managed.state = FINISHED
+        if finish_reason is not None:
+            managed.finish_reason = finish_reason
+        self.finished[managed.seq_id] = managed
+        self.running.pop(managed.seq_id, None)
+
+    def _preempt(self, victim: ManagedSequence) -> None:
+        """Suspend a running sequence by freeing its KV blocks; it will recompute on resume."""
+        if victim.seq_id in self.bm.allocated_blocks:
+            self.bm.free_blocks(victim.seq_id)
+        victim.seq = None
+        victim.has_been_prefilled = False
+        victim.state = WAITING
+        victim.preemptions += 1
+        self.preemptions += 1
+        self.running.pop(victim.seq_id, None)
+        # Re-queue at the back so older surviving sequences finish and release blocks first.
+        self.waiting_queue.append(victim)
+        self._block_wait_guard = True
+
+    def _ensure_blocks_for_step(self, managed: ManagedSequence, missing_blocks: int) -> bool:
+        """Ensure ``missing_blocks`` free blocks exist, preempting LIFO victims if needed."""
+        if missing_blocks <= self.bm.num_free_blocks:
+            return True
+
+        while missing_blocks > self.bm.num_free_blocks:
+            # Pick most-recently-admitted running sequence other than ``managed``.
+            candidates = [m for sid, m in self.running.items() if sid != managed.seq_id]
+            if not candidates:
+                break
+            victim = candidates[-1]
+            self._preempt(victim)
+
+        return missing_blocks <= self.bm.num_free_blocks
+
+    def _lookup_prefix_hits(self, ctx_ids: torch.Tensor) -> tuple[list[int], list[str]]:
+        """Walk full blocks via chained hash and return (hit_blocks, all_full_hashes)."""
         block_size = self.kv_cache.block_size
-        prompt_len = int(prompt_ids.shape[0])
-        num_full_blocks = prompt_len // block_size
-        # Leave at least 1 token uncached so prefill always runs to produce logits.
-        max_reusable = (prompt_len - 1) // block_size
-        tokens = prompt_ids.tolist()
+        ctx_len = int(ctx_ids.shape[0])
+        num_full_blocks = ctx_len // block_size
+        max_reusable = (ctx_len - 1) // block_size
+        tokens = ctx_ids.tolist()
 
         hashes: list[str] = []
         prev_hash: str | None = None
@@ -145,10 +198,28 @@ class Scheduler:
 
     def _try_admit(self):
         block_size = self.kv_cache.block_size
-        while self.waiting_queue and self.bm.free_block_pool:
-            managed = self.waiting_queue.pop(0)
+        # If a preemption occurred and sequences are still running, wait until
+        # pressure eases (running drains or enough free blocks return) to avoid livelock.
+        if self._block_wait_guard and self.running:
+            return
+        self._block_wait_guard = False
+
+        while self.waiting_queue and self.bm.num_free_blocks > 0:
+            managed = self.waiting_queue[0]
+            ctx_ids = self._context_ids(managed)
+            ctx_len = int(ctx_ids.shape[0])
+
+            # Check whether this sequence's first chunk fits alongside already-running ones.
+            if self.running:
+                first_tokens = min(ctx_len, self.chunk_size) if self.chunk_size else ctx_len
+                needed_blocks = (first_tokens + block_size - 1) // block_size
+                if needed_blocks > self.bm.num_free_blocks:
+                    # Wait cleanly in queue rather than thrashing already-running work.
+                    break
+
+            self.waiting_queue.pop(0)
             if self.enable_prefix_caching and self.bm.enable_prefix_caching:
-                hit_blocks, _ = self._lookup_prefix_hits(managed.prompt_ids)
+                hit_blocks, _ = self._lookup_prefix_hits(ctx_ids)
                 if hit_blocks:
                     for blk in hit_blocks:
                         self.bm.attach_cached_block(managed.seq_id, blk)
@@ -183,30 +254,47 @@ class Scheduler:
             prev_hash = h
 
     def _step_sequence(self, managed: ManagedSequence):
-        if not managed.has_been_prefilled:
-            uncached_prompt = managed.prompt_ids[managed.seq.seq_len :]
-            step_tokens = int(uncached_prompt.shape[0])
-        else:
-            uncached_prompt = None
-            step_tokens = 1
+        if managed.seq_id not in self.running:
+            return
 
-        required_blocks = (managed.seq.seq_len + step_tokens + self.kv_cache.block_size - 1) // self.kv_cache.block_size
+        is_prefill_phase = not managed.has_been_prefilled
+        is_last_chunk = True
+        if is_prefill_phase:
+            ctx_ids = self._context_ids(managed)
+            remaining = int(ctx_ids.shape[0]) - managed.seq.seq_len
+            if self.chunk_size is not None and remaining > self.chunk_size:
+                step_tokens = self.chunk_size
+                is_last_chunk = False
+            else:
+                step_tokens = remaining
+                is_last_chunk = True
+            step_input = ctx_ids[managed.seq.seq_len : managed.seq.seq_len + step_tokens]
+        else:
+            step_tokens = 1
+            step_input = None
+
+        required_blocks = (
+            managed.seq.seq_len + step_tokens + self.kv_cache.block_size - 1
+        ) // self.kv_cache.block_size
         missing_blocks = required_blocks - len(managed.seq.block_indices)
-        if missing_blocks > len(self.bm.free_block_pool):
+        if missing_blocks > 0 and not self._ensure_blocks_for_step(managed, missing_blocks):
+            # Only fails if the single sequence alone exceeds total pool capacity.
             managed.error = "KV cache is exhausted before this request can grow."
-            self._evict(managed)
+            self._evict(managed, finish_reason="error")
             return
 
         with torch.no_grad():
-            if not managed.has_been_prefilled:
-                is_full_prefill = managed.seq.seq_len == 0 or step_tokens > 1
+            if is_prefill_phase:
+                use_prefill_mask = managed.seq.seq_len == 0 or step_tokens > 1
                 logits = self.runner.forward_one_sequence(
                     self.kv_cache,
                     self.bm,
                     managed.seq,
-                    input_ids=uncached_prompt,
-                    is_prefill=is_full_prefill,
+                    input_ids=step_input,
+                    is_prefill=use_prefill_mask,
                 )
+                if not is_last_chunk:
+                    return
                 managed.has_been_prefilled = True
                 self._register_prompt_prefix_blocks(managed)
             else:
@@ -243,8 +331,10 @@ class Scheduler:
         if managed.stop_sequences:
             text = self.tokenizer.decode(managed.generated_ids, skip_special_tokens=True)
             hit_stop = any(stop and stop in text for stop in managed.stop_sequences)
-        if hit_eos or hit_max_len or hit_stop:
-            self._evict(managed)
+        if hit_eos or hit_stop:
+            self._evict(managed, finish_reason="stop")
+        elif hit_max_len:
+            self._evict(managed, finish_reason="length")
 
     def cancel_request(self, seq_id):
         self.waiting_queue = [m for m in self.waiting_queue if m.seq_id != seq_id]
@@ -260,12 +350,16 @@ class Scheduler:
             return bool(self.waiting_queue)
 
         tokens_processed = 0
-        for _, managed in list(self.running.items()):
-            token_cost = (
-                int(managed.prompt_ids.shape[0]) - managed.seq.seq_len
-                if not managed.has_been_prefilled
-                else 1
-            )
+        for seq_id in list(self.running.keys()):
+            managed = self.running.get(seq_id)
+            if managed is None:
+                # Sequence was preempted earlier in this iteration.
+                continue
+            if not managed.has_been_prefilled:
+                remaining = int(self._context_ids(managed).shape[0]) - managed.seq.seq_len
+                token_cost = min(remaining, self.chunk_size) if self.chunk_size else remaining
+            else:
+                token_cost = 1
             if tokens_processed and self.max_batched_tokens is not None and (
                 tokens_processed + token_cost > self.max_batched_tokens
             ):
