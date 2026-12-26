@@ -184,6 +184,8 @@ def bench_pico(
     sched_kwargs = {}
     if chunked_prefill_size is not None:
         sched_kwargs["chunk_size"] = chunked_prefill_size
+    if use_cuda_graphs:
+        sched_kwargs["enable_cuda_graphs"] = True
     if extra_kwargs:
         sched_kwargs.update(extra_kwargs)
 
@@ -192,6 +194,9 @@ def bench_pico(
         runner.use_triton = use_triton
 
     sched = Scheduler(runner, block_manager=bm, kv_cache=kv_cache, **sched_kwargs)
+    if sched.cuda_graph_runner is not None:
+        # Pre-capture the target bucket before timing so steady-state replay is measured.
+        sched.cuda_graph_runner._select_bucket(len(prompts))
     # Prevent early EOS so every run generates the exact fixed output length.
     sched.tokenizer = _NoEosTokenizer(tokenizer)
     for i, prompt in enumerate(prompts):
@@ -203,6 +208,16 @@ def bench_pico(
     _sync(device)
     t0 = time.perf_counter()
     orig_step_seq = sched._step_sequence
+    orig_step_cg = sched._step_decode_batch_cuda_graph
+
+    def _record_new_tokens():
+        _sync(device)
+        now = time.perf_counter()
+        for sid, count in prev_len.items():
+            managed = sched.running.get(sid) or sched.finished.get(sid)
+            if managed is not None and len(managed.generated_ids) > count:
+                token_times[sid].append(now)
+                prev_len[sid] = len(managed.generated_ids)
 
     def timed_step_seq(managed):
         orig_step_seq(managed)
@@ -213,7 +228,12 @@ def bench_pico(
             token_times[managed.seq_id].append(now)
             prev_len[managed.seq_id] = cur_len
 
+    def timed_step_cg(batch):
+        orig_step_cg(batch)
+        _record_new_tokens()
+
     sched._step_sequence = timed_step_seq
+    sched._step_decode_batch_cuda_graph = timed_step_cg
     finished = sched.run(max_steps=max_new_tokens * len(prompts) + 256)
     _sync(device)
     t1 = time.perf_counter()
@@ -258,7 +278,7 @@ def main() -> None:
     parser.add_argument("--output-tokens", type=int, default=64)
     parser.add_argument("--num-blocks", type=int, default=512)
     parser.add_argument("--block-size", type=int, default=16)
-    parser.add_argument("--engines", nargs="+", default=["hf", "pico"], choices=["hf", "pico", "pico_triton"])
+    parser.add_argument("--engines", nargs="+", default=["hf", "pico"], choices=["hf", "pico", "pico_triton", "pico_cuda_graph"])
     parser.add_argument("--tag", default="baseline")
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
@@ -276,6 +296,9 @@ def main() -> None:
         bench_pico(runner, tokenizer, FIXED_PROMPTS[:1], 4, device=args.device, dtype=dtype, num_blocks=64, block_size=args.block_size)
     if "pico_triton" in args.engines:
         bench_pico(runner, tokenizer, FIXED_PROMPTS[:1], 4, device=args.device, dtype=dtype, num_blocks=64, block_size=args.block_size, use_triton=True, label="pico_vllm_triton")
+    if "pico_cuda_graph" in args.engines:
+        # Warm up Triton kernels and CUDA allocator once.
+        bench_pico(runner, tokenizer, FIXED_PROMPTS[:1], 2, device=args.device, dtype=dtype, num_blocks=args.num_blocks, block_size=args.block_size, use_triton=True, use_cuda_graphs=True, label="warmup")
 
     rows: list[dict] = []
     for c in args.concurrencies:
@@ -299,6 +322,17 @@ def main() -> None:
                 device=args.device, dtype=dtype,
                 num_blocks=args.num_blocks, block_size=args.block_size,
                 label="pico_vllm_triton", use_triton=True,
+            )
+            rows.append(res)
+            print(res, flush=True)
+        if "pico_cuda_graph" in args.engines:
+            # Capture once inside a reusable runner if benchmarking multiple concurrencies?
+            # Note: bench_pico creates a fresh KVCache, so capture is included unless cached.
+            res = bench_pico(
+                runner, tokenizer, prompts, args.output_tokens,
+                device=args.device, dtype=dtype,
+                num_blocks=args.num_blocks, block_size=args.block_size,
+                label="pico_vllm_cuda_graph", use_triton=True, use_cuda_graphs=True,
             )
             rows.append(res)
             print(res, flush=True)

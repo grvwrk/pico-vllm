@@ -72,6 +72,8 @@ class Scheduler:
         max_batched_tokens: int | None = None,
         enable_prefix_caching: bool = False,
         chunk_size: int | None = None,
+        enable_cuda_graphs: bool = False,
+        cuda_graph_buckets: tuple[int, ...] = (1, 4, 8, 16),
     ):
         if isinstance(model_or_runner, ModelRunner):
             self.runner = model_or_runner
@@ -93,6 +95,13 @@ class Scheduler:
         if enable_prefix_caching:
             self.bm.enable_prefix_caching = True
         self.device = self.runner.device
+        self.cuda_graph_runner = None
+        if enable_cuda_graphs:
+            from pico_vllm.engine.cuda_graph_decode import BatchedDecodeGraphRunner
+
+            self.cuda_graph_runner = BatchedDecodeGraphRunner(
+                self.runner, self.kv_cache, buckets=cuda_graph_buckets
+            )
 
         self.waiting_queue: list[ManagedSequence] = []
         self.running: dict[object, ManagedSequence] = {}
@@ -259,6 +268,69 @@ class Scheduler:
             self.bm.register_full_block(managed.seq.block_indices[b], h)
             prev_hash = h
 
+    def _finalize_token(self, managed: ManagedSequence, logits: torch.Tensor) -> None:
+        next_token = sample_token(
+            logits,
+            temperature=managed.temperature,
+            top_k=managed.top_k,
+            top_p=managed.top_p,
+            generator=managed.generator,
+        )
+        managed.generated_ids.append(next_token)
+
+        hit_eos = next_token == self.tokenizer.eos_token_id
+        hit_max_len = len(managed.generated_ids) >= managed.max_new_tokens
+        hit_stop = False
+        if managed.stop_sequences:
+            text = self.tokenizer.decode(managed.generated_ids, skip_special_tokens=True)
+            for stop in managed.stop_sequences:
+                if stop and stop in text:
+                    hit_stop = True
+                    managed.matched_stop = stop
+                    break
+        if hit_eos or hit_stop:
+            self._evict(managed, finish_reason="stop")
+        elif hit_max_len:
+            self._evict(managed, finish_reason="length")
+
+    def _step_decode_batch_cuda_graph(self, decode_batch: list[ManagedSequence]) -> None:
+        """Execute a group of decode sequences via a single bucketed CUDA graph replay."""
+        block_size = self.kv_cache.block_size
+        ready: list[ManagedSequence] = []
+        for managed in decode_batch:
+            if managed.seq_id not in self.running:
+                continue
+            required_blocks = (managed.seq.seq_len + 1 + block_size - 1) // block_size
+            missing = required_blocks - len(managed.seq.block_indices)
+            if missing > 0 and not self._ensure_blocks_for_step(managed, missing):
+                managed.error = "KV cache is exhausted before this request can grow."
+                self._evict(managed, finish_reason="error")
+                continue
+            if managed.seq_id not in self.running:
+                continue
+            if managed.seq.seq_len > 0 and managed.seq.seq_len % block_size == 0:
+                new_blk = self.bm.allocate_block(managed.seq_id)
+                managed.seq.block_indices.append(new_blk)
+            ready.append(managed)
+
+        # Drop any sequence that was preempted by a sibling during block allocation.
+        ready = [m for m in ready if m.seq_id in self.running]
+        if not ready:
+            return
+
+        token_ids = [m.generated_ids[-1] for m in ready]
+        positions = [m.seq.seq_len for m in ready]
+        block_tables = [list(m.seq.block_indices) for m in ready]
+        slot_blocks = [m.seq.block_indices[p // block_size] for m, p in zip(ready, positions)]
+        slot_offsets = [p % block_size for p in positions]
+
+        logits_batch = self.cuda_graph_runner.decode_batch(
+            token_ids, positions, block_tables, slot_blocks, slot_offsets
+        )
+        for idx, managed in enumerate(ready):
+            managed.seq.seq_len += 1
+            self._finalize_token(managed, logits_batch[idx])
+
     def _step_sequence(self, managed: ManagedSequence):
         if managed.seq_id not in self.running:
             return
@@ -284,7 +356,6 @@ class Scheduler:
         ) // self.kv_cache.block_size
         missing_blocks = required_blocks - len(managed.seq.block_indices)
         if missing_blocks > 0 and not self._ensure_blocks_for_step(managed, missing_blocks):
-            # Only fails if the single sequence alone exceeds total pool capacity.
             managed.error = "KV cache is exhausted before this request can grow."
             self._evict(managed, finish_reason="error")
             return
@@ -314,29 +385,7 @@ class Scheduler:
                     is_prefill=False,
                 )
 
-        next_token = sample_token(
-            logits,
-            temperature=managed.temperature,
-            top_k=managed.top_k,
-            top_p=managed.top_p,
-            generator=managed.generator,
-        )
-        managed.generated_ids.append(next_token)
-
-        hit_eos = next_token == self.tokenizer.eos_token_id
-        hit_max_len = len(managed.generated_ids) >= managed.max_new_tokens
-        hit_stop = False
-        if managed.stop_sequences:
-            text = self.tokenizer.decode(managed.generated_ids, skip_special_tokens=True)
-            for stop in managed.stop_sequences:
-                if stop and stop in text:
-                    hit_stop = True
-                    managed.matched_stop = stop
-                    break
-        if hit_eos or hit_stop:
-            self._evict(managed, finish_reason="stop")
-        elif hit_max_len:
-            self._evict(managed, finish_reason="length")
+        self._finalize_token(managed, logits)
 
     def cancel_request(self, seq_id):
         self.waiting_queue = [m for m in self.waiting_queue if m.seq_id != seq_id]
@@ -351,11 +400,22 @@ class Scheduler:
         if not self.running:
             return bool(self.waiting_queue)
 
+        if self.cuda_graph_runner is not None:
+            prefills = [m for m in self.running.values() if not m.has_been_prefilled]
+            decodes = [m for m in self.running.values() if m.has_been_prefilled]
+            for managed in prefills:
+                if managed.seq_id in self.running:
+                    self._step_sequence(managed)
+            if decodes:
+                max_b = self.cuda_graph_runner.buckets[-1]
+                for start in range(0, len(decodes), max_b):
+                    self._step_decode_batch_cuda_graph(decodes[start : start + max_b])
+            return bool(self.running or self.waiting_queue)
+
         tokens_processed = 0
         for seq_id in list(self.running.keys()):
             managed = self.running.get(seq_id)
             if managed is None:
-                # Sequence was preempted earlier in this iteration.
                 continue
             if not managed.has_been_prefilled:
                 remaining = int(self._context_ids(managed).shape[0]) - managed.seq.seq_len
