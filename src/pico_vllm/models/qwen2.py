@@ -12,10 +12,11 @@ from pico_vllm.models.base import ModelArchitecture, ModelRunner
 class Qwen2Runner(ModelRunner):
     """Runner for Qwen2's decoder layout, RoPE, GQA, and MLP blocks."""
 
-    def __init__(self, model_id: str, model, tokenizer):
+    def __init__(self, model_id: str, model, tokenizer, *, use_triton: bool = False):
         self.model_id = model_id
         self.model = model
         self.tokenizer = tokenizer
+        self.use_triton = use_triton
         config = model.config
         self.architecture = ModelArchitecture(
             num_layers=config.num_hidden_layers,
@@ -25,12 +26,14 @@ class Qwen2Runner(ModelRunner):
         )
 
     @classmethod
-    def from_pretrained(cls, model_id: str, *, device: str, dtype: torch.dtype) -> "Qwen2Runner":
+    def from_pretrained(
+        cls, model_id: str, *, device: str, dtype: torch.dtype, use_triton: bool = False
+    ) -> "Qwen2Runner":
         tokenizer = AutoTokenizer.from_pretrained(model_id)
-        model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=dtype)
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype)
         model.to(device)
         model.eval()
-        return cls(model_id, model, tokenizer)
+        return cls(model_id, model, tokenizer, use_triton=use_triton)
 
     def _apply_rope(self, x, seq_len, position_ids):
         dummy_hidden = torch.zeros(
@@ -46,7 +49,16 @@ class Qwen2Runner(ModelRunner):
         sin = sin.squeeze(0).unsqueeze(0)
         return (x * cos) + (rotate_half(x) * sin)
 
-    def forward_one_sequence(self, kv_cache, block_manager, sequence, input_ids, *, is_prefill: bool, intermediates=None):
+    def forward_one_sequence(
+        self,
+        kv_cache,
+        block_manager,
+        sequence,
+        input_ids,
+        *,
+        is_prefill: bool,
+        intermediates=None,
+    ):
         """Run the Qwen2 layers using pico-vLLM's paged KV-cache attention."""
         seq_len = input_ids.shape[0]
         position_offset = sequence.seq_len
@@ -55,6 +67,7 @@ class Qwen2Runner(ModelRunner):
             position_offset, position_offset + seq_len, device=input_ids.device
         ).unsqueeze(0)
         architecture = self.architecture
+        block_table = None
 
         for layer_idx, layer in enumerate(self.model.model.layers):
             residual = hidden_states
@@ -87,7 +100,20 @@ class Qwen2Runner(ModelRunner):
                         k[:, token_index, :], v[:, token_index, :],
                     )
 
-            attention = paged_attention(q, kv_cache, layer=layer_idx, seq=sequence, is_prefill=is_prefill)
+            if layer_idx == 0 and self.use_triton and not is_prefill and seq_len == 1 and input_ids.is_cuda:
+                block_table = torch.tensor(
+                    sequence.block_indices, dtype=torch.int32, device=input_ids.device
+                )
+
+            attention = paged_attention(
+                q,
+                kv_cache,
+                layer=layer_idx,
+                seq=sequence,
+                is_prefill=is_prefill,
+                use_triton=self.use_triton,
+                block_table=block_table,
+            )
             attention = attention.transpose(0, 1).reshape(
                 1, seq_len, architecture.num_heads * architecture.head_dim
             )

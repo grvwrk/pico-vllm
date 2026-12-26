@@ -97,7 +97,7 @@ def test_paged_attention_matches_hf():
     first_layer_value = output.past_key_values.layers[LAYER].values
 
     bm = BlockManager(num_block=8)
-    kv_cache = KVCache()
+    kv_cache = KVCache(dtype=first_layer_key.dtype, device=first_layer_key.device)
 
     initial_block = bm.allocate_block("test_seq")
     seq = Sequence(seq_id="test_seq", initial_block_index=initial_block)

@@ -1,0 +1,32 @@
+{
+  "tag": "phase5_prefix_cache",
+  "timestamp_utc": "2026-12-26T17:03:12.834535+00:00",
+  "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 4050 Laptop GPU",
+  "dtype": "torch.bfloat16",
+  "results": [
+    {
+      "enable_prefix_caching": false,
+      "requests": 8,
+      "prefix_tokens": 326,
+      "avg_hit_tokens": 0.0,
+      "cache_hits": 0,
+      "cache_misses": 0,
+      "ttft_p50_ms": 552.803,
+      "ttft_p95_ms": 598.923,
+      "ttft_mean_ms": 553.673
+    },
+    {
+      "enable_prefix_caching": true,
+      "requests": 8,
+      "prefix_tokens": 326,
+      "avg_hit_tokens": 320.0,
+      "cache_hits": 160,
+      "cache_misses": 3,
+      "ttft_p50_ms": 95.913,
+      "ttft_p95_ms": 115.706,
+      "ttft_mean_ms": 100.334
+    }
+  ]
+}

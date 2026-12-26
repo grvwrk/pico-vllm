@@ -189,6 +189,89 @@ otherwise stall it entirely.
 
 ---
 
+## results
+
+all numbers below were measured on `NVIDIA GeForce RTX 4050 Laptop GPU` (6141 MiB), `torch 2.11.0+cu128`, `transformers 5.16.1`, `triton-windows 3.6.0.post26`, model `Qwen/Qwen2.5-0.5B-Instruct`, `bfloat16`.
+
+### tests
+
+```bash
+.\.venv\Scripts\python.exe -m pytest -v
+```
+
+### throughput and latency (64 output tokens per request)
+
+reproduce:
+
+```bash
+.\.venv\Scripts\python.exe bench/benchmark.py --dtype bfloat16 --concurrencies 1 4 8 16 --output-tokens 64 --tag baseline
+.\.venv\Scripts\python.exe bench/benchmark.py --dtype bfloat16 --concurrencies 1 4 8 16 --output-tokens 64 --engines pico pico_triton --tag phase4_triton
+.\.venv\Scripts\python.exe bench/benchmark.py --dtype bfloat16 --concurrencies 1 4 8 16 --output-tokens 64 --engines hf pico_cuda_graph --tag phase8_cuda_graphs
+.\.venv\Scripts\python.exe bench/make_table.py bench/results/baseline.json bench/results/phase4_triton.json bench/results/phase8_cuda_graphs.json
+```
+
+| tag | engine | concurrency | output tok/s | ttft p50 (ms) | ttft p95 (ms) | itl p50 (ms) | itl p95 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | hf_generate | 1 | 20.51 | 56.80 | 56.80 | 47.85 | 55.63 |
+| baseline | pico_vllm | 1 | 13.79 | 92.72 | 92.72 | 71.48 | 81.27 |
+| baseline | hf_generate | 4 | 88.17 | 94.76 | 94.76 | 43.87 | 52.59 |
+| baseline | pico_vllm | 4 | 14.57 | 192.45 | 307.89 | 272.58 | 288.29 |
+| baseline | hf_generate | 8 | 176.59 | 54.12 | 54.12 | 44.89 | 49.76 |
+| baseline | pico_vllm | 8 | 14.52 | 387.34 | 660.27 | 547.45 | 571.88 |
+| baseline | hf_generate | 16 | 353.51 | 70.85 | 70.85 | 45.10 | 48.41 |
+| baseline | pico_vllm | 16 | 14.91 | 703.38 | 1272.15 | 1069.54 | 1122.75 |
+| phase4_triton | pico_vllm | 1 | 14.93 | 74.36 | 74.36 | 66.58 | 70.56 |
+| phase4_triton | pico_vllm_triton | 1 | 17.29 | 75.45 | 75.45 | 56.23 | 62.18 |
+| phase4_triton | pico_vllm | 4 | 15.04 | 201.52 | 317.27 | 264.00 | 279.74 |
+| phase4_triton | pico_vllm_triton | 4 | 17.26 | 211.99 | 328.31 | 228.47 | 244.66 |
+| phase4_triton | pico_vllm | 8 | 14.36 | 382.51 | 655.93 | 553.50 | 582.39 |
+| phase4_triton | pico_vllm_triton | 8 | 17.31 | 374.93 | 649.58 | 459.09 | 480.10 |
+| phase4_triton | pico_vllm | 16 | 14.34 | 679.25 | 1240.52 | 1120.61 | 1169.40 |
+| phase4_triton | pico_vllm_triton | 16 | 15.97 | 734.48 | 1294.78 | 986.68 | 1094.73 |
+| phase8_cuda_graphs | hf_generate | 1 | 19.60 | 58.87 | 58.87 | 50.51 | 53.48 |
+| phase8_cuda_graphs | pico_vllm_cuda_graph | 1 | 116.38 | 89.53 | 89.53 | 7.17 | 8.69 |
+| phase8_cuda_graphs | hf_generate | 4 | 80.45 | 114.55 | 114.55 | 48.48 | 53.21 |
+| phase8_cuda_graphs | pico_vllm_cuda_graph | 4 | 285.29 | 209.47 | 326.30 | 8.59 | 10.67 |
+| phase8_cuda_graphs | hf_generate | 8 | 171.15 | 46.91 | 46.91 | 47.47 | 50.71 |
+| phase8_cuda_graphs | pico_vllm_cuda_graph | 8 | 404.35 | 372.08 | 651.70 | 8.94 | 11.02 |
+| phase8_cuda_graphs | hf_generate | 16 | 346.27 | 58.00 | 58.00 | 45.75 | 50.07 |
+| phase8_cuda_graphs | pico_vllm_cuda_graph | 16 | 479.10 | 765.77 | 1389.35 | 10.00 | 14.91 |
+
+### prefix caching (326-token shared prefix, 8 requests, block size 16)
+
+reproduce:
+
+```bash
+.\.venv\Scripts\python.exe bench/bench_prefix_cache.py
+```
+
+| enable_prefix_caching | avg hit tokens | cache hits | cache misses | ttft p50 (ms) | ttft p95 (ms) | ttft mean (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| false | 0.0 | 0 | 0 | 552.80 | 598.92 | 553.67 |
+| true | 320.0 | 160 | 3 | 95.91 | 115.71 | 100.33 |
+
+### chunked prefill (1,366-token prompt arriving mid-decode)
+
+reproduce:
+
+```bash
+.\.venv\Scripts\python.exe bench/bench_chunked_prefill.py
+```
+
+| chunk_size | decode itl p50 (ms) | decode itl p95 (ms) | decode itl max (ms) |
+| --- | ---: | ---: | ---: |
+| none | 68.51 | 160.08 | 2153.40 |
+| 64 | 237.06 | 251.92 | 255.47 |
+
+### known limitations
+
+- prefills run one sequence at a time using a python per-token kv write loop; ttft at concurrency 16 (`765.77 ms` p50) is slower than hf's batched prefill (`58.00 ms`).
+- `chunk_size=64` cuts max decode stall from `2153.40 ms` to `255.47 ms`, but raises median itl during prefill because each chunk invokes a full 24-layer python loop.
+- cuda graphs capture decode steps only for fixed buckets `(1, 4, 8, 16)` with a configurable `max_blocks_per_seq` (default 64); sequences larger than that limit raise `ValueError`.
+- single gpu, single model (`Qwen/Qwen2.5-0.5B-Instruct`).
+
+---
+
 ## Architecture
 
 ```mermaid

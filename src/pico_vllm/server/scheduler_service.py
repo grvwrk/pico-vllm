@@ -141,8 +141,9 @@ class SchedulerService:
                 if pending.tokens is not None:
                     pending.tokens.put_nowait(None)
                 if not pending.completion.done():
-                    if managed.error:
-                        pending.completion.set_exception(RuntimeError(managed.error))
+                    error = getattr(managed, "error", None)
+                    if error:
+                        pending.completion.set_exception(RuntimeError(error))
                     else:
                         pending.completion.set_result(managed)
             # The result is handed to its waiting future; retaining it in the
