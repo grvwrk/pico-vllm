@@ -46,10 +46,11 @@ def paged_attention(
     When ``use_triton=True`` and decoding on CUDA (``not is_prefill`` and
     ``query.shape[1] == 1``), dispatches to the fused Triton decode kernel
     that reads K/V directly through the block table without gathering.
-    Otherwise falls back to the PyTorch reference path (``gather_kv`` + SDPA
-    with ``enable_gqa``).
+    Supports both full prefill (``q_len == kv_len``) and offset/chunked prefill
+    (``1 < q_len < kv_len``) via an explicit bottom-right causal mask.
     """
-    if use_triton and not is_prefill and query.shape[1] == 1 and query.is_cuda:
+    q_len = query.shape[1]
+    if use_triton and not is_prefill and q_len == 1 and query.is_cuda:
         if not is_triton_available():
             raise RuntimeError("use_triton=True requested, but Triton/CUDA is unavailable.")
         if block_table is None:
@@ -63,6 +64,18 @@ def paged_attention(
         )
 
     gathered_keys, gathered_values = gather_kv(kv_cache, layer, seq)
+    kv_len = gathered_keys.shape[1]
+
+    attn_mask = None
+    use_is_causal = is_prefill
+    if is_prefill and q_len != kv_len:
+        # Bottom-right causal mask for prefix-cached or chunked prefill:
+        # query row i at absolute position (offset + i) attends to keys 0..(offset + i).
+        offset = kv_len - q_len
+        q_pos = torch.arange(q_len, device=query.device).unsqueeze(1) + offset
+        k_pos = torch.arange(kv_len, device=query.device).unsqueeze(0)
+        attn_mask = k_pos <= q_pos
+        use_is_causal = False
 
     query = query.unsqueeze(0)
     keys = gathered_keys.unsqueeze(0)
@@ -72,7 +85,8 @@ def paged_attention(
         query,
         keys,
         values,
-        is_causal=is_prefill,
+        attn_mask=attn_mask,
+        is_causal=use_is_causal,
         enable_gqa=kv_cache.architecture.num_heads != kv_cache.architecture.num_kv_heads,
     )
     return output.squeeze(0)
