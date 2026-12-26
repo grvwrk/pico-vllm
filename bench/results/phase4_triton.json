@@ -1,0 +1,102 @@
+{
+  "tag": "phase4_triton",
+  "timestamp_utc": "2026-12-26T17:01:34.278711+00:00",
+  "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 4050 Laptop GPU",
+  "torch_version": "2.11.0+cu128",
+  "dtype": "bfloat16",
+  "output_tokens_per_request": 64,
+  "num_blocks": 512,
+  "block_size": 16,
+  "results": [
+    {
+      "engine": "pico_vllm",
+      "concurrency": 1,
+      "output_tokens": 64,
+      "elapsed_s": 4.285913,
+      "throughput_tok_s": 14.933,
+      "ttft_p50_ms": 74.364,
+      "ttft_p95_ms": 74.364,
+      "itl_p50_ms": 66.576,
+      "itl_p95_ms": 70.561
+    },
+    {
+      "engine": "pico_vllm_triton",
+      "concurrency": 1,
+      "output_tokens": 64,
+      "elapsed_s": 3.701204,
+      "throughput_tok_s": 17.292,
+      "ttft_p50_ms": 75.451,
+      "ttft_p95_ms": 75.451,
+      "itl_p50_ms": 56.233,
+      "itl_p95_ms": 62.176
+    },
+    {
+      "engine": "pico_vllm",
+      "concurrency": 4,
+      "output_tokens": 256,
+      "elapsed_s": 17.015422,
+      "throughput_tok_s": 15.045,
+      "ttft_p50_ms": 201.523,
+      "ttft_p95_ms": 317.269,
+      "itl_p50_ms": 264.005,
+      "itl_p95_ms": 279.738
+    },
+    {
+      "engine": "pico_vllm_triton",
+      "concurrency": 4,
+      "output_tokens": 256,
+      "elapsed_s": 14.8315,
+      "throughput_tok_s": 17.261,
+      "ttft_p50_ms": 211.991,
+      "ttft_p95_ms": 328.311,
+      "itl_p50_ms": 228.473,
+      "itl_p95_ms": 244.662
+    },
+    {
+      "engine": "pico_vllm",
+      "concurrency": 8,
+      "output_tokens": 512,
+      "elapsed_s": 35.653433,
+      "throughput_tok_s": 14.36,
+      "ttft_p50_ms": 382.506,
+      "ttft_p95_ms": 655.93,
+      "itl_p50_ms": 553.5,
+      "itl_p95_ms": 582.386
+    },
+    {
+      "engine": "pico_vllm_triton",
+      "concurrency": 8,
+      "output_tokens": 512,
+      "elapsed_s": 29.578126,
+      "throughput_tok_s": 17.31,
+      "ttft_p50_ms": 374.931,
+      "ttft_p95_ms": 649.579,
+      "itl_p50_ms": 459.092,
+      "itl_p95_ms": 480.104
+    },
+    {
+      "engine": "pico_vllm",
+      "concurrency": 16,
+      "output_tokens": 1024,
+      "elapsed_s": 71.430608,
+      "throughput_tok_s": 14.336,
+      "ttft_p50_ms": 679.249,
+      "ttft_p95_ms": 1240.523,
+      "itl_p50_ms": 1120.614,
+      "itl_p95_ms": 1169.396
+    },
+    {
+      "engine": "pico_vllm_triton",
+      "concurrency": 16,
+      "output_tokens": 1024,
+      "elapsed_s": 64.105561,
+      "throughput_tok_s": 15.974,
+      "ttft_p50_ms": 734.48,
+      "ttft_p95_ms": 1294.78,
+      "itl_p50_ms": 986.677,
+      "itl_p95_ms": 1094.732
+    }
+  ]
+}

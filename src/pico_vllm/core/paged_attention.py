@@ -1,6 +1,10 @@
 import torch
 from pico_vllm.core.kv_cache import KVCache
 from pico_vllm.core.sequence import Sequence
+from pico_vllm.core.triton_paged_attention import (
+    is_triton_available,
+    triton_paged_attention_decode,
+)
 
 
 def gather_kv(kv_cache: KVCache, layer, seq: Sequence):
@@ -26,27 +30,38 @@ def gather_kv(kv_cache: KVCache, layer, seq: Sequence):
     return key_vectors, value_vectors
 
 
-def paged_attention(query, kv_cache: KVCache, layer, seq: Sequence, is_prefill: bool):
+def paged_attention(
+    query,
+    kv_cache: KVCache,
+    layer,
+    seq: Sequence,
+    is_prefill: bool,
+    *,
+    use_triton: bool = False,
+    block_table: torch.Tensor | None = None,
+):
     """
     Runs scaled dot-product attention for a sequence using its paged KV-cache.
 
-    Gathers the sequence's real (non-padded) key/value data from its allocated
-    blocks and computes GQA attention directly via ``enable_gqa`` so we avoid
-    materializing expanded KV heads and match HuggingFace's SDPA kernel path.
-    Uses a causal mask during prefill (query attends over the full prompt) and
-    no mask during decode (a single new token's query attending over an
-    already-causal cache has nothing future to hide).
-
-    Args:
-        query: (num_query_heads, q_len, head_dim)
-        kv_cache: the KVCache holding this sequence's stored key/value data
-        layer: which transformer layer's cache to read from
-        seq: the Sequence whose block_indices and seq_len define what to gather
-        is_prefill: True during prompt processing, False during token-by-token decode
-
-    Returns:
-        output: (num_query_heads, q_len, head_dim)
+    When ``use_triton=True`` and decoding on CUDA (``not is_prefill`` and
+    ``query.shape[1] == 1``), dispatches to the fused Triton decode kernel
+    that reads K/V directly through the block table without gathering.
+    Otherwise falls back to the PyTorch reference path (``gather_kv`` + SDPA
+    with ``enable_gqa``).
     """
+    if use_triton and not is_prefill and query.shape[1] == 1 and query.is_cuda:
+        if not is_triton_available():
+            raise RuntimeError("use_triton=True requested, but Triton/CUDA is unavailable.")
+        if block_table is None:
+            block_table = torch.tensor(seq.block_indices, dtype=torch.int32, device=query.device)
+        return triton_paged_attention_decode(
+            query,
+            kv_cache.key_cache[layer],
+            kv_cache.value_cache[layer],
+            block_table,
+            seq.seq_len,
+        )
+
     gathered_keys, gathered_values = gather_kv(kv_cache, layer, seq)
 
     query = query.unsqueeze(0)
